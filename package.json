@@ -1,0 +1,21 @@
+{
+  "name": "owner-report-cron",
+  "version": "1.0.0",
+  "description": "Prosperity REIS cron service that fetches AppFolio scheduled email reports, renders branded HTML owner statements, and stages Gmail drafts.",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "trigger:local": "node scripts/trigger-local.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "csv-parse": "^5.5.6",
+    "express": "^4.21.0",
+    "googleapis": "^144.0.0",
+    "node-cron": "^3.0.3"
+  }
+}
