@@ -2,18 +2,22 @@
 
 Replaces the Cowork `monthly-owner-report` scheduled task with a Railway-hosted Node.js cron service. **Token cost during execution: 0.** Eliminates browser automation, AppFolio session/MFA risk, and Cowork dispatcher delays.
 
-## Architecture
+## Architecture (v2 — General Ledger + Owner Directory)
 
 ```
 AppFolio (scheduled email reports)
         │  9am ET on 7th & 23rd
         ▼
 Gmail (donotreply@appfolio.com → kirk@prosperityindustries.net)
+   ├── General Ledger CSV    (every cycle — provides per-property transactions)
+   ├── Owner Directory CSV   (monthly — provides owner name/email/property mapping)
+   └── Open Work Orders CSV  (optional — adds per-property WO status)
         │
         ▼
 Railway cron (this service) — 10am ET on 7th & 23rd
-        │  Gmail API: search + fetch attachment
-        │  Parse CSV → per-owner data
+        │  Gmail API: search + fetch latest of each
+        │  Parse CSVs → join GL by property to owner from Directory
+        │  Group: per owner → per property → transactions/WOs/notables
         │  Render branded HTML (Prosperity REIS template)
         │  Gmail API: drafts.create per owner
         ▼
@@ -23,82 +27,74 @@ Drafts staged in Kirk's Gmail for review/send
 Summary email to Kirk
 ```
 
+## Why this design
+
+- **Single source of owner identity:** Owner Directory CSV. No more separate Compendium maintenance.
+- **Single source of financial data:** General Ledger CSV. Per-property transactions, joined to owners via the Directory.
+- **Owners hate the AppFolio Owner Statement format,** so we render our own branded HTML grouped by property under each owner.
+- **Token cost: 0** — pure Node.js, no LLM calls during runtime.
+- **Cron reliability:** Railway. None of the Cowork dispatcher delays.
+
 ## Setup
 
-### 1. AppFolio scheduled email reports (one-time, ~30 min)
+### 1. AppFolio scheduled email reports (one-time, ~15 min)
 
 In AppFolio:
 
-1. Reports → Owner Statement (Enhanced)
-   - Set filter: All active owners, full reporting period (the service computes the period from email receive date)
-   - Click **Schedule** → Email delivery → CSV format
-   - Recipient: `kirk@prosperityindustries.net`
-   - Frequency: Monthly on the **7th and 23rd at 9:00 AM ET**
-   - Subject: leave default (`Owner Statement (Enhanced)`)
-2. Reports → Open Work Orders
-   - Same recipient + schedule
-   - CSV format
-   - Subject: leave default (`Open Work Orders`)
+1. **General Ledger** — go to Reports → General Ledger → set filters:
+   - Properties: All
+   - Date range: **Current Month** (relative — auto-shifts each cycle)
+   - Click **Save Report** with name `owner-cron GL`
+   - Then Reports → Scheduled Reports → New Scheduled Report:
+     - Saved Report: `owner-cron GL`
+     - Format: **CSV**
+     - Recipients: `kirk@prosperityindustries.net`
+     - Frequency: **Monthly**, Start Date `5/7/2026` (covers post-23rd cycle)
+   - Repeat with another schedule, Start Date `5/23/2026` (covers post-7th cycle)
 
-Once a few cycles have come through, verify by searching `from:donotreply@appfolio.com subject:"Owner Statement"` in Gmail.
+2. **Owner Directory** — Reports → Owner Directory:
+   - Save as `owner-cron Directory`
+   - Schedule: Monthly, Start Date `5/1/2026` (less frequent — owner data rarely changes)
+   - Format: **CSV**
+   - Recipients: `kirk@prosperityindustries.net`
 
-### 2. Google OAuth — get a refresh token (one-time)
+3. **Open Work Orders** (optional) — Reports → Open Work Orders:
+   - Save as `owner-cron WOs`
+   - Schedule: Monthly on 5/7 + 5/23
+   - Format: **CSV**
 
-You need a refresh token so Railway can call the Gmail API as Kirk without re-consenting.
+Once configured, all reports fire from AppFolio's servers automatically — no further AppFolio session needed.
 
-1. Go to https://console.cloud.google.com/apis/credentials
-2. Create OAuth 2.0 Client ID → **Desktop app** → name it "owner-report-cron"
-3. Copy the Client ID + Client Secret
-4. Add `http://localhost:53682/oauth-callback` to Authorized redirect URIs (under the credential's edit screen)
-5. Enable the Gmail API for the project (APIs & Services → Library → Gmail API → Enable)
-6. On your laptop (not Railway):
+### 2. Google OAuth — one-time refresh-token capture
 
-   ```bash
-   npm install
-   GOOGLE_CLIENT_ID="..." GOOGLE_CLIENT_SECRET="..." node scripts/get-refresh-token.js
-   ```
+See `scripts/get-refresh-token.js` and the parent project's setup notes. Required scopes:
 
-   Open the URL it prints, log in as `kirk@prosperityindustries.net`, approve. The refresh token will print to the terminal.
-
-### 3. Railway deployment
-
-Either path works — pick one:
-
-**Path A — GitHub auto-deploy (recommended, matches tax-capture-server pattern):**
-
-1. Push this directory to a new repo: `Kirkwmu/owner-report-cron`
-2. Railway → New service → Deploy from GitHub repo → pick `owner-report-cron`
-3. Add it to the existing **illustrious-nurturing** project so it inherits the static outbound IP (162.220.232.99)
-4. Set env vars (see below)
-5. Deploy. Service will start, hit `/health` to verify.
-
-**Path B — Railway CLI:**
-
-```bash
-railway init owner-report-cron
-railway up
-railway domain
+```
+https://www.googleapis.com/auth/gmail.readonly
+https://www.googleapis.com/auth/gmail.compose
+https://www.googleapis.com/auth/gmail.send
 ```
 
-### 4. Railway environment variables
+### 3. Railway environment variables
 
 | Variable | Value |
 |---|---|
-| `GOOGLE_CLIENT_ID` | from step 2 |
-| `GOOGLE_CLIENT_SECRET` | from step 2 |
-| `GOOGLE_REFRESH_TOKEN` | from step 2 (output of `get-refresh-token.js`) |
+| `GOOGLE_CLIENT_ID` | from Google Cloud OAuth client |
+| `GOOGLE_CLIENT_SECRET` | same |
+| `GOOGLE_REFRESH_TOKEN` | from `get-refresh-token.js` |
 | `GMAIL_USER` | `kirk@prosperityindustries.net` |
-| `API_KEY` | generate a long random string (`openssl rand -hex 32`) |
+| `API_KEY` | long random string for `/trigger` auth |
 | `NOTIFY_EMAIL` | `kirk@prosperityindustries.net` |
 | `TZ` | `America/New_York` |
-| `CRON_SCHEDULE` | `0 10 7,23 * *` (default — fires at 10am ET on 7th and 23rd) |
-| `APPFOLIO_REPORT_FROM` | `donotreply@appfolio.com` (default) |
-| `APPFOLIO_OWNER_STATEMENT_SUBJECT` | `Owner Statement (Enhanced)` (default) |
-| `APPFOLIO_OPEN_WO_SUBJECT` | `Open Work Orders` (default) |
+| `CRON_SCHEDULE` | `0 10 7,23 * *` (default) |
+| `APPFOLIO_REPORT_FROM` | `donotreply@appfolio.com` |
+| `APPFOLIO_GL_SUBJECT` | `General Ledger` |
+| `APPFOLIO_OWNER_DIRECTORY_SUBJECT` | `Owner Directory` |
+| `APPFOLIO_OPEN_WO_SUBJECT` | `Open Work Orders` |
+
+If your AppFolio scheduled report names differ, update the matching `_SUBJECT` env var.
 
 ## Manual trigger (e.g., 4/1–4/15 backfill)
-
-Once deployed, fire a one-off run for any period:
 
 ```bash
 curl -X POST https://owner-report-cron-production.up.railway.app/trigger \
@@ -110,55 +106,40 @@ curl -X POST https://owner-report-cron-production.up.railway.app/trigger \
 Or auto-resolve from today's date:
 
 ```bash
-curl -X POST https://owner-report-cron-production.up.railway.app/trigger \
-  -H "x-api-key: $API_KEY"
+curl -X POST https://owner-report-cron-production.up.railway.app/trigger -H "x-api-key: $API_KEY"
 ```
-
-Returns 202 immediately. Watch Railway logs or wait for the summary email.
-
-## After deployment — disable the Cowork task
-
-Once a Railway cycle has run successfully, archive the Cowork `monthly-owner-report` task to prevent duplicate drafts:
-
-1. In Cowork: scheduled-tasks panel → `monthly-owner-report` → toggle Enabled off
-2. Update the description to `[ARCHIVED-MIGRATED-TO-RAILWAY] Replaced by owner-report-cron service. See https://github.com/Kirkwmu/owner-report-cron`
-
-## Token & cost comparison
-
-| | Cowork browser run | Railway cron |
-|---|---|---|
-| Claude tokens per cycle | ~500K–2M | 0 |
-| Tokens per year (24 cycles) | ~12M–48M | 0 |
-| Wall time per cycle | 30–90 min | 10–30 sec |
-| Failure modes | session, MFA, dispatcher | only Gmail API outage or schema drift |
-| Incremental $ | (token cost) | $0 (Pro plan covers it) |
-
-## Troubleshooting
-
-**"No Owner Statement (Enhanced) email found"** — AppFolio scheduled report didn't fire or didn't send. Check AppFolio scheduled reports panel + Gmail filter rules.
-
-**"Owner has no email on file"** — Owner record in AppFolio is missing the email field. Listed in summary as skipped. Update in AppFolio and re-trigger.
-
-**Gmail 401 / token expired** — refresh token revoked. Re-run `scripts/get-refresh-token.js` and update Railway env var.
-
-**Schema drift (CSV columns moved)** — `lib/csv-parser.js` `pick()` calls handle most rename cases; add new candidate column names there.
 
 ## File map
 
 ```
-server.js              Express + node-cron entrypoint
-railway.json           Railway build/deploy config
-package.json           Node dependencies
-.env.example           Env var template
+server.js                    Express + node-cron entrypoint
+railway.json                 Railway build/deploy config
+package.json                 Node dependencies
+.env.example                 Env var template
 lib/
-  orchestrator.js      End-to-end run flow
-  period-resolver.js   7th/23rd → reporting window logic
-  gmail-client.js      OAuth + search + drafts.create + send
-  report-fetcher.js    Find + download AppFolio scheduled-report emails
-  csv-parser.js        Owner Statement + Open WO CSV parsers
-  report-template.js   Branded HTML template (Prosperity REIS)
-  logger.js            Structured stdout logger for Railway
+  orchestrator.js            End-to-end flow (v2 — GL + Directory join)
+  period-resolver.js         7th/23rd → reporting window logic
+  gmail-client.js            OAuth + search + drafts.create + send
+  report-fetcher.js          Find + download AppFolio scheduled-report emails (3)
+  gl-parser.js               General Ledger CSV → per-property transactions
+  owner-directory-parser.js  Owner Directory CSV → property→owner map
+  csv-parser.js              Legacy parsers (Owner Statement, Open WOs)
+  report-template.js         Branded HTML template (Prosperity REIS, per-property layout)
+  logger.js                  Structured stdout logger for Railway
 scripts/
-  get-refresh-token.js One-time OAuth flow → prints refresh token
-  trigger-local.js     Run a cycle locally without going through HTTP
+  get-refresh-token.js       One-time OAuth flow → prints refresh token
+  trigger-local.js           Run a cycle locally without going through HTTP
+test-v2.mjs                  Synthetic-data integration test for v2 architecture
 ```
+
+## Troubleshooting
+
+**"No 'Owner Directory' email found within 35 days"** — the AppFolio scheduled report didn't fire or wasn't configured. Check AppFolio Scheduled Reports panel.
+
+**"No 'General Ledger' email found within 4 days"** — same root cause for the GL report.
+
+**"GL property not found in Owner Directory"** — a property appeared in the GL but isn't mapped to any owner in the Directory. Either the Directory is stale (re-run it) OR the property names don't match between the two reports (e.g., GL says `1234 Main St` but Directory says `1234 Main Street`). The matcher does substring fallback but exact match is preferred.
+
+**Gmail 401 / token expired** — refresh token revoked. Re-run `scripts/get-refresh-token.js` and update Railway env var.
+
+**Schema drift (CSV columns moved)** — the `pick()` helpers in `gl-parser.js` and `owner-directory-parser.js` accept multiple candidate header names. Add new candidates as needed.
